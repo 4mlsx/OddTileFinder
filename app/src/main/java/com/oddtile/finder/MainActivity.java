@@ -24,7 +24,11 @@ public class MainActivity extends Activity {
         Button stop = new Button(this);
         stop.setText("Stop finder");
         stop.setOnClickListener(v -> stopService(new Intent(this, CaptureService.class)));
+        Button tap = new Button(this);
+        tap.setText("Allow tapping");
+        tap.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         layout.addView(start);
+        layout.addView(tap);
         layout.addView(stop);
         setContentView(layout);
     }

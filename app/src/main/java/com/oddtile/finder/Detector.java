@@ -5,7 +5,7 @@ import java.util.*;
 public class Detector {
     public interface Pixels { int rgb(int x, int y); }
     public static class Result {
-        public int row, col, left, top, size, gridTop;
+        public int row, col, left, top, size, gridTop, gap, oddRgb, baseRgb;
         public String odd, base;
     }
 
@@ -96,7 +96,19 @@ public class Detector {
         res.col = before / side + 1;
         res.odd = hex(mean[odd]);
         res.base = hex(med);
+        res.oddRgb = rgb(mean[odd]);
+        res.baseRgb = rgb(med);
+        int pitch = Integer.MAX_VALUE; // distance between neighbouring columns gives the gap between tiles
+        for (int[] o : tiles) {
+            int d = Math.abs(o[0] - t[0]);
+            if (d > t[2] / 2) pitch = Math.min(pitch, d);
+        }
+        res.gap = pitch == Integer.MAX_VALUE ? t[2] / 10 : Math.max(3, pitch - t[2]);
         return res;
+    }
+
+    private static int rgb(double[] c) {
+        return (int) Math.round(c[0]) << 16 | (int) Math.round(c[1]) << 8 | (int) Math.round(c[2]);
     }
 
     private static String hex(double[] c) {

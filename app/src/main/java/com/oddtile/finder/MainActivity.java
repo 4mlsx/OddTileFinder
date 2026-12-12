@@ -15,6 +15,8 @@ import android.widget.LinearLayout;
 public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        if (Build.VERSION.SDK_INT >= 33)
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setGravity(Gravity.CENTER);

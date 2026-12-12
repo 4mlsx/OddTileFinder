@@ -3,6 +3,7 @@ package com.oddtile.finder;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
@@ -13,6 +14,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
@@ -25,6 +27,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -35,6 +38,7 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 public class CaptureService extends Service {
     private MediaProjection projection;
@@ -47,7 +51,10 @@ public class CaptureService extends Service {
     private SharedPreferences prefs;
     private Detector.Result current;
     private String last = "", tappedBase = "";
-    private int tries;
+    private int tries, lastSig, width, height;
+    private Image held;
+    private boolean queued;
+    private long lastRun;
 
     // Taps once the screen has held still for the chosen delay; retries only while nothing changes
     private final Runnable tapNow = new Runnable() {
@@ -62,18 +69,56 @@ public class CaptureService extends Service {
         }
     };
 
+    // Scan thread: looks at the newest frame at most every 40 ms, and only runs the full scan if the screen changed
+    private final Runnable process = new Runnable() {
+        @Override public void run() {
+            queued = false;
+            Image image = held;
+            held = null;
+            if (image == null) return;
+            lastRun = SystemClock.uptimeMillis();
+            try {
+                Image.Plane plane = image.getPlanes()[0];
+                ByteBuffer buf = plane.getBuffer().order(ByteOrder.LITTLE_ENDIAN);
+                int rs = plane.getRowStride(), ps = plane.getPixelStride();
+                int sig = 17;
+                for (int py = 0; py < height; py += height / 64)
+                    for (int px = 0; px < width; px += width / 32)
+                        sig = sig * 31 + buf.getInt(py * rs + px * ps);
+                if (sig == lastSig) return;
+                lastSig = sig;
+                handle(Detector.find((x, y) -> {
+                    int v = buf.getInt(y * rs + x * ps);
+                    return (v & 255) << 16 | (v & 0xFF00) | (v >> 16 & 255);
+                }, width, height));
+            } catch (RuntimeException ignored) {
+                // skip this frame
+            } finally {
+                image.close();
+            }
+        }
+    };
+
     private int delay() { return 30 + (100 - prefs.getInt("speed", 90)) * 5; }
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
     @Override public int onStartCommand(Intent in, int flags, int id) {
+        if (in != null && "STOP".equals(in.getAction())) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         if (in == null || projection != null) return START_NOT_STICKY;
         prefs = getSharedPreferences("s", MODE_PRIVATE);
         getSystemService(NotificationManager.class).createNotificationChannel(
                 new NotificationChannel("c", "Capture", NotificationManager.IMPORTANCE_LOW));
+        PendingIntent stop = PendingIntent.getService(this, 0,
+                new Intent(this, CaptureService.class).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE);
         Notification note = new Notification.Builder(this, "c")
                 .setContentTitle("Odd Tile Finder is running")
-                .setSmallIcon(android.R.drawable.ic_menu_view).build();
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stop)
+                .build();
         if (Build.VERSION.SDK_INT >= 29)
             startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
         else startForeground(1, note);
@@ -82,6 +127,8 @@ public class CaptureService extends Service {
         DisplayMetrics dm = new DisplayMetrics();
         wm.getDefaultDisplay().getRealMetrics(dm);
         final int w = dm.widthPixels, h = dm.heightPixels;
+        width = w;
+        height = h;
 
         marker = new Marker(this);
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(-1, -1,
@@ -99,8 +146,8 @@ public class CaptureService extends Service {
         thread = new HandlerThread("scan");
         thread.start();
         bg = new Handler(thread.getLooper());
-        reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
-        reader.setOnImageAvailableListener(r -> scan(r, w, h), bg);
+        reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
+        reader.setOnImageAvailableListener(this::onFrame, bg);
         projection = getSystemService(MediaProjectionManager.class)
                 .getMediaProjection(in.getIntExtra("code", 0), in.getParcelableExtra("data"));
         projection.registerCallback(new MediaProjection.Callback() {
@@ -114,26 +161,32 @@ public class CaptureService extends Service {
         return START_NOT_STICKY;
     }
 
-    private void scan(ImageReader r, int w, int h) {
-        try (Image image = r.acquireLatestImage()) {
+    // Keeps only the newest frame and schedules one scan
+    private void onFrame(ImageReader r) {
+        try {
+            Image image = r.acquireLatestImage();
             if (image == null) return;
-            Image.Plane plane = image.getPlanes()[0];
-            ByteBuffer buf = plane.getBuffer();
-            int rowStride = plane.getRowStride(), pixelStride = plane.getPixelStride();
-            Detector.Result res = Detector.find((x, y) -> {
-                int i = y * rowStride + x * pixelStride;
-                return (buf.get(i) & 255) << 16 | (buf.get(i + 1) & 255) << 8 | (buf.get(i + 2) & 255);
-            }, w, h);
-            String key = res == null ? "" : res.left + "," + res.top + res.odd;
-            if (key.equals(last)) return;
-            last = key;
-            current = res;
-            marker.post(() -> { marker.result = res; marker.invalidate(); });
-            if (res == null) bg.removeCallbacks(tapNow);
-            else if (!res.base.equals(tappedBase)) { // new level: debounce, then tap
-                bg.removeCallbacks(tapNow);
-                bg.postDelayed(tapNow, delay());
+            if (held != null) held.close();
+            held = image;
+            if (!queued) {
+                queued = true;
+                bg.postDelayed(process, Math.max(0, lastRun + 40 - SystemClock.uptimeMillis()));
             }
+        } catch (RuntimeException ignored) {
+            // skip this frame
+        }
+    }
+
+    private void handle(Detector.Result res) {
+        String key = res == null ? "" : res.left + "," + res.top + res.odd;
+        if (key.equals(last)) return;
+        last = key;
+        current = res;
+        marker.post(() -> { marker.result = res; marker.invalidate(); });
+        if (res == null) bg.removeCallbacks(tapNow);
+        else if (!res.base.equals(tappedBase)) { // new level: debounce, then tap
+            bg.removeCallbacks(tapNow);
+            bg.postDelayed(tapNow, delay());
         }
     }
 
@@ -146,7 +199,7 @@ public class CaptureService extends Service {
         return t;
     }
 
-    // Floating controls: tap on/off, speed slider, delay label (drag it to move the panel)
+    // Floating controls: STOP, tap on/off, speed slider, delay label (drag it to move the panel)
     private void addPanel(WindowManager wm, int w, int h) {
         int pad = w / 54;
         panel = new LinearLayout(this);
@@ -157,7 +210,25 @@ public class CaptureService extends Service {
         back.setCornerRadius(pad * 2);
         panel.setBackground(back);
 
+        TextView stopBtn = label("STOP", pad);
+        stopBtn.setTextColor(0xFFFF6B6B);
+        stopBtn.setTypeface(null, Typeface.BOLD);
+        stopBtn.setPadding(pad * 2, pad, pad * 2, pad);
+        stopBtn.setOnTouchListener((v, e) -> {
+            if (e.getAction() == MotionEvent.ACTION_DOWN) stopSelf(); // on touch-down, so a cancelled touch can't stop it working
+            return true;
+        });
         TextView toggle = label(prefs.getBoolean("auto", true) ? "Tap ON" : "Tap OFF", pad);
+        toggle.setOnTouchListener((v, e) -> {
+            if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                boolean on = !prefs.getBoolean("auto", true);
+                prefs.edit().putBoolean("auto", on).apply();
+                toggle.setText(on ? "Tap ON" : "Tap OFF");
+                bg.removeCallbacks(tapNow);
+                if (on) bg.postDelayed(tapNow, delay());
+            }
+            return true;
+        });
         TextView ms = label(delay() + " ms", pad);
         SeekBar bar = new SeekBar(this);
         bar.setMax(100);
@@ -172,14 +243,9 @@ public class CaptureService extends Service {
             @Override public void onStartTrackingTouch(SeekBar s) { }
             @Override public void onStopTrackingTouch(SeekBar s) { }
         });
-        toggle.setOnClickListener(v -> {
-            boolean on = !prefs.getBoolean("auto", true);
-            prefs.edit().putBoolean("auto", on).apply();
-            toggle.setText(on ? "Tap ON" : "Tap OFF");
-            if (on) bg.postDelayed(tapNow, delay());
-        });
+        panel.addView(stopBtn);
         panel.addView(toggle);
-        panel.addView(bar, new LinearLayout.LayoutParams(w * 4 / 10, LinearLayout.LayoutParams.WRAP_CONTENT));
+        panel.addView(bar, new LinearLayout.LayoutParams(w * 32 / 100, LinearLayout.LayoutParams.WRAP_CONTENT));
         panel.addView(ms);
 
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(-2, -2,
@@ -189,7 +255,7 @@ public class CaptureService extends Service {
                         | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.TOP | Gravity.START;
-        lp.x = w / 5;
+        lp.x = w * 17 / 100;
         lp.y = h * 115 / 1000;
         ms.setOnTouchListener(new View.OnTouchListener() {
             int x0, y0;
@@ -214,6 +280,7 @@ public class CaptureService extends Service {
             thread.quitSafely();
             try { thread.join(); } catch (InterruptedException ignored) { }
         }
+        if (held != null) held.close();
         if (reader != null) reader.close();
         if (projection != null) projection.stop();
         WindowManager wm = getSystemService(WindowManager.class);
